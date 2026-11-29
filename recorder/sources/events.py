@@ -24,12 +24,19 @@ saw the name halted, so settings that were already there at registration are not
 baseline is kept in state across processes on purpose: settings that changed between two processes, while the
 name stayed halted, are a real change and are announced at the first read of the new process.
 
-Every trade of the hot names on Hyperliquid also comes from the WebSocket "trades" feed (class Trades below,
-from 2026-11-29), so a replay can tell what traded between two 10 s books, not only how the book moved.
+Every trade of the hot names on Hyperliquid also comes from the WebSocket "trades" feed, and every change of
+their best bid and ask from the "bbo" feed (class Trades below, both from 2026-11-29), so a replay can tell what
+traded between two 10 s books and where the top of the book was at any instant. Hyperliquid's l2Book feed
+was measured at one message per 10 s a name (2026-11-29), no finer than the poll, so it is not used; bbo came
+2-5 times a second a name.
 
 Rows: {"kind": "trigger", "name", "why": "move" | "new" | "registered" | "prep", "move", "oracle"?, "prep"?},
 {"kind": "book", "name", "hl", "lighter"} and {"kind": "trades", "name", "hl": [[time ms, px, sz, side, tid], ...]}
-(side "B" when the taker bought, "A" when it sold; the trade's users are not kept).
+(side "B" when the taker bought, "A" when it sold; the trade's users are not kept),
+{"kind": "bbo", "name", "hl": [[time ms, bid px, bid sz, bid orders, ask px, ask sz, ask orders], ...]} (None for
+an empty side), {"kind": "cover", "name", "from": s, "to": s} for a piece of time the feeds certainly
+delivered that name, and {"kind": "loss", "from": s, "to": s} when the buffer dropped some of them: a replay
+counts a window as complete only if cover rows span it and no loss row touches it (see class Trades).
 The state is published unencrypted, so it holds names only as hashes (they come from the venues' APIs):
 state["known"] the names seen so far, state["hot"] hash -> expiry for moves, state["new"] the same for
 listings, state["registered"] halted names seen,
@@ -89,21 +96,32 @@ def push(title: str, body: str) -> None:
 
 
 class Trades:
-    """Every Hyperliquid trade of the hot names, from the WebSocket "trades" feed in a background thread.
+    """Every Hyperliquid trade and best bid/ask change of the hot names, from the WebSocket "trades" and "bbo"
+    feeds in a background thread.
 
     The info API's recentTrades gives only the last 10 trades (about 2 s of BTC), so a 10 s poll misses most;
-    the feed sends all of them. run() sets the names wanted and takes what came since the last run. A
+    the feeds send all of them. run() sets the names wanted and takes what came since the last run. A
     (re)subscription first sends recent trades again, which are dropped by (time, coin, tid), the key
-    Hyperliquid gives for a trade. The feed counts as up from the first message after connecting until
-    nothing (not even a pong) has come for WS_QUIET_S; while it is down nothing is kept, and the status
-    says for how long. A job's last seconds after its final run, and the minutes between jobs, are not
-    kept (the books have the same gap).
+    Hyperliquid gives for a trade.
+
+    Coverage, for a replay to know which windows are complete: a name is covered from the moment both of its
+    subscriptions (trades and bbo) are acknowledged on this connection until the last message the connection
+    received and fully processed before it failed, or until the name stopped being wanted. Each message is
+    received, buffered and counted toward coverage under one lock, and take() reads under the same lock, so a
+    cover row never runs past data that was not handed over with it. Each run takes the covered pieces so far
+    as "cover" rows; anything not inside a cover row (a pending subscription, the time between the last message
+    and noticing a dead connection, a job's end, a crash, the minutes between jobs) is not covered. Trades or
+    bbo dropped because the buffer was full give a "loss" row spanning the receipt times of the dropped
+    messages; a replay treats a window touching it as incomplete. Cover and loss times are this machine's clock
+    at receipt; trades and bbo carry Hyperliquid's time, so a replay pads the comparison by a second.
     """
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.want: set = set()
         self.buf: dict = {}
+        self.bbo: dict = {}
+        self.last_bbo: dict = {}
         self.seen: set = set()
         self.order: deque = deque()
         self.up = False
@@ -111,36 +129,94 @@ class Trades:
         self.reconnects = 0
         self.held = 0
         self.dropped = 0
+        self.heard = 0.0          # the connection's last fully processed message
+        self.acked: dict = {}     # name -> the feeds whose subscription this connection acknowledged
+        self.cov: dict = {}       # name -> start of its open covered piece on this connection
+        self.drop_span = None     # (first, last) receipt time of messages dropped since the last take
+        self.closed: list = []    # (name, from, to) pieces that ended
+        self.last_take = time.time()
         self.thread = None
 
     def wanted(self, want: set) -> None:
         with self.lock:
+            for c in self.want - set(want):  # stops being kept now, so its piece ends at the last message kept
+                self._close(c)
+                self.acked.pop(c, None)
             self.want = set(want)
             if not self.thread:
                 self.thread = threading.Thread(target=self.loop, daemon=True)
                 self.thread.start()
 
-    def take(self) -> tuple[dict, int]:
+    def take(self) -> tuple[dict, dict, list, list, int]:
         with self.lock:
-            out, self.buf, self.held = self.buf, {}, 0
+            out, bbo, self.buf, self.bbo, self.held = self.buf, self.bbo, {}, {}, 0
             dropped, self.dropped = self.dropped, 0
-        return out, dropped
+            cover, self.closed = self.closed, []
+            for c, start in self.cov.items():
+                if self.heard > start:
+                    cover.append((c, start, self.heard))
+                    self.cov[c] = self.heard
+            loss = [self.drop_span] if self.drop_span else []
+            self.drop_span = None
+        return out, bbo, cover, loss, dropped
 
-    def keep(self, data: list) -> None:
+    def _drop(self) -> None:  # under lock
+        self.dropped += 1
+        a = self.drop_span[0] if self.drop_span else self.heard
+        self.drop_span = (a, self.heard)
+
+    def on_message(self, m: dict, at: float) -> None:
+        """One received message, handled whole under the lock: coverage, acknowledgements and the buffer move
+        together."""
         with self.lock:
-            for x in data:
-                k = (x["time"], x["coin"], x["tid"])
-                if k in self.seen or x["coin"] not in self.want:
-                    continue
-                self.seen.add(k)
-                self.order.append(k)
-                if len(self.order) > SEEN_MAX:
-                    self.seen.discard(self.order.popleft())
-                if self.held >= BUF_MAX:
-                    self.dropped += 1
-                    continue
-                self.held += 1
-                self.buf.setdefault(x["coin"], []).append((x["time"], x["px"], x["sz"], x["side"], x["tid"]))
+            self.heard = at
+            self.up = True
+            ch = m.get("channel")
+            if ch == "subscriptionResponse":
+                d = m.get("data") or {}
+                sub = d.get("subscription") or {}
+                c, typ = sub.get("coin"), sub.get("type")
+                if d.get("method") == "subscribe" and c in self.want and typ in ("trades", "bbo"):
+                    self.acked.setdefault(c, set()).add(typ)
+                    if self.acked[c] == {"trades", "bbo"} and c not in self.cov:
+                        self.cov[c] = at
+            elif ch == "trades":
+                self._keep(m.get("data") or [])
+            elif ch == "bbo":
+                self._keep_bbo(m.get("data") or {})
+
+    def _close(self, c: str) -> None:  # under lock
+        start = self.cov.pop(c, None)
+        if start is not None and self.heard > start:
+            self.closed.append((c, start, self.heard))
+
+    def _keep(self, data: list) -> None:  # under lock
+        for x in data:
+            k = (x["time"], x["coin"], x["tid"])
+            if k in self.seen or x["coin"] not in self.want:
+                continue
+            if self.held >= BUF_MAX:
+                self._drop()
+                continue
+            self.seen.add(k)
+            self.order.append(k)
+            if len(self.order) > SEEN_MAX:
+                self.seen.discard(self.order.popleft())
+            self.held += 1
+            self.buf.setdefault(x["coin"], []).append((x["time"], x["px"], x["sz"], x["side"], x["tid"]))
+
+    def _keep_bbo(self, d: dict) -> None:  # under lock
+        c, t = d.get("coin"), d.get("time")
+        if c not in self.want or self.last_bbo.get(c) == t:  # a resubscription repeats the current one
+            return
+        if self.held >= BUF_MAX:
+            self._drop()
+            return
+        self.last_bbo[c] = t
+        self.held += 1
+        b, a = (d.get("bbo") or [None, None])[:2]
+        row = [t] + ([b["px"], b["sz"], b["n"]] if b else [None] * 3) + ([a["px"], a["sz"], a["n"]] if a else [None] * 3)
+        self.bbo.setdefault(c, []).append(row)
 
     def loop(self) -> None:
         while True:
@@ -148,29 +224,28 @@ class Trades:
             try:
                 w = WS(HL_WS, timeout=5)
                 subbed: set = set()
-                last_ping = heard = time.time()
+                last_ping = quiet_from = time.time()
                 while True:
                     with self.lock:
                         want = set(self.want)
                     for c in sorted(want - subbed):
-                        w.send({"method": "subscribe", "subscription": {"type": "trades", "coin": c}})
+                        for typ in ("trades", "bbo"):
+                            w.send({"method": "subscribe", "subscription": {"type": typ, "coin": c}})
                     for c in sorted(subbed - want):
-                        w.send({"method": "unsubscribe", "subscription": {"type": "trades", "coin": c}})
+                        for typ in ("trades", "bbo"):
+                            w.send({"method": "unsubscribe", "subscription": {"type": typ, "coin": c}})
                     subbed = want
                     if time.time() - last_ping > WS_PING_S:
                         w.send({"method": "ping"})
                         last_ping = time.time()
-                    if time.time() - heard > WS_QUIET_S:
+                    if time.time() - quiet_from > WS_QUIET_S:
                         raise TimeoutError("feed quiet")
                     try:
                         m = w.recv()
                     except TimeoutError:
                         continue
-                    heard = time.time()
-                    with self.lock:
-                        self.up = True
-                    if m.get("channel") == "trades":
-                        self.keep(m.get("data") or [])
+                    quiet_from = time.time()
+                    self.on_message(m, quiet_from)
             except Exception:
                 pass
             if w:
@@ -179,10 +254,14 @@ class Trades:
                 except Exception:
                     pass
             with self.lock:
+                for c in list(self.cov):
+                    self._close(c)
+                self.acked = {}
                 if self.up:
                     self.down_since = time.time()
                     self.reconnects += 1
                 self.up = False
+                self.last_bbo = {}
             time.sleep(5)
 
     def status(self) -> dict:
@@ -379,9 +458,15 @@ def run(state: dict) -> list[dict]:
                 failed += 1
         rows.append(row)
 
-    got, dropped = _trades.take()
+    got, bbo, cover, loss, dropped = _trades.take()
     for name, trades in got.items():
         rows.append({"t": now, "kind": "trades", "name": name, "hl": trades})
+    for name, ticks in bbo.items():
+        rows.append({"t": now, "kind": "bbo", "name": name, "hl": ticks})
+    for name, a, b in cover:
+        rows.append({"t": now, "kind": "cover", "name": name, "from": a, "to": b})
+    for a, b in loss:
+        rows.append({"t": now, "kind": "loss", "from": a, "to": b})
     feed = _trades.status()
     feed_down = (bool(hot_names) and not feed["up"] and feed["down_s"] > WS_DOWN_S) or dropped > 0
 
