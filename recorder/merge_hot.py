@@ -9,7 +9,9 @@ Nothing else is taken: each line keeps its own record of what it has seen. Write
 """
 
 import json
+import math
 import os
+import re
 import sys
 import time
 
@@ -33,7 +35,14 @@ def main() -> None:
     added = 0
     for k in ("hot", "new"):
         cur = ev.setdefault(k, {})
-        for h, exp in (best.get(k) or {}).items():
+        theirs = best.get(k) or {}
+        if not isinstance(theirs, dict):
+            continue
+        for h, exp in theirs.items():
+            # only what the events source writes: 16-hex-digit hashes and finite numeric expiries
+            if not (isinstance(h, str) and re.fullmatch(r"[0-9a-f]{16}", h)) or isinstance(exp, bool) \
+                    or not isinstance(exp, (int, float)) or not math.isfinite(exp):
+                continue
             if exp > now and exp > cur.get(h, 0):
                 added += h not in cur
                 cur[h] = exp
