@@ -36,6 +36,13 @@ minutes, each source in its own thread at its own interval, then starts the next
 - each source's state (when it last ran; for blobs, the last L1 block kept) goes into the `recorder-state`
   release, and moves on only once the hour is kept.
 
+**A second line for events** ([`recorder-b.yml`](../.github/workflows/recorder-b.yml), from 2026-11-30): each
+job above leaves a 5-6 minute gap before the next (measured 2026-11-29: about :25 to :31 every hour), and the
+books and trades around a move are wanted whole. The second line runs only `events` (`RECORDER_ONLY=events`),
+started half an hour out of step, into its own releases (`recorder-b-YYYYMM`, `recorder-b-state`), without push
+notifications. `read.py --line b` reads it; a reader merges the two lines (fabrknt/makerpit does). Stop it with
+`RECORDER_B_STOP=1`.
+
 [`health.py`](health.py) runs daily ([`recorder-health.yml`](../.github/workflows/recorder-health.yml)):
 from the last 24 hours' `count.json` it flags a source whose complete calls fall under 80% of what its
 interval allows (counted from the source's first hour, so a new source or the first day isn't a gap), one

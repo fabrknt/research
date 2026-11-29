@@ -1,0 +1,118 @@
+# The recorder's second line (2026-11-30): only the events source, half an hour out of step with recorder.yml.
+# Each recorder job leaves a 5-6 minute gap between hours (measured 2026-11-29: about :25 to :31, every hour);
+# this line records events through those minutes, so a replay (fabrknt/makerpit) can merge the two and get
+# whole windows around moves. Same encryption and layout as recorder.yml, in its own releases
+# (recorder-b-YYYYMM, recorder-b-state); no push notifications (recorder.yml sends those); no xStocks summary.
+# Stop it with the repo variable RECORDER_B_STOP=1 (RECORDER_STOP=1 stops both).
+name: recorder-b
+
+on:
+  schedule:
+    - cron: "47 * * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "minutes to record"
+        default: "55"
+
+concurrency:
+  group: recorder-b
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    permissions:
+      contents: write  # releases: the hour and the state
+      actions: write   # to start the next hour
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+    steps:
+      - name: Stop when asked
+        id: window
+        run: |
+          if [ "${{ vars.RECORDER_STOP }}" = "1" ] || [ "${{ vars.RECORDER_B_STOP }}" = "1" ]; then echo "stopped by repo variable"; exit 1; fi
+      # From here on the next hour starts even if this one fails.
+      - uses: actions/checkout@v4
+      # Start empty only when there is no state yet; if it exists but can't be read, skip the hour rather
+      # than start Lighter's blobs from an hour back and skip what lies between.
+      - name: Last state
+        id: state
+        run: |
+          # The state is kept as state.json and state.next.json, and each save replaces first the copy it
+          # was not read from, so one good copy survives a failed upload. A state release with neither
+          # stops here instead of starting over.
+          if assets=$(gh release view recorder-b-state -R "$R" --json assets -q '.assets[].name' 2>"$RUNNER_TEMP/err"); then
+            for f in state.json state.next.json; do
+              if echo "$assets" | grep -qx "$f"; then
+                gh release download recorder-b-state -R "$R" -p "$f" -O "$RUNNER_TEMP/state.json" &&
+                  { echo "from=$f" >> "$GITHUB_OUTPUT"; exit 0; }
+              fi
+            done
+            echo "recorder-b-state has no readable state"; exit 1
+          elif grep -q "release not found" "$RUNNER_TEMP/err"; then
+            echo "no state yet"; echo '{}' > "$RUNNER_TEMP/state.json"
+          else
+            cat "$RUNNER_TEMP/err"; exit 1
+          fi
+      - name: Record
+        id: record
+        if: steps.state.outcome == 'success'
+        continue-on-error: true
+        env:
+          RECORDER_ONLY: events
+        run: python3 -I recorder/record.py "${{ inputs.minutes || '55' }}" "$RUNNER_TEMP/out" "$RUNNER_TEMP/state.json"
+      - name: Encrypt
+        if: always()
+        id: pack
+        run: |
+          out=$RUNNER_TEMP/out pack=$RUNNER_TEMP/pack
+          [ -f "$out/count.json" ] || { echo "nothing recorded"; exit 0; }
+          mkdir -p "$pack"
+          tar czf "$RUNNER_TEMP/data.tgz" -C "$out" .
+          openssl rand -hex -out "$RUNNER_TEMP/key.bin" 32  # hex: -pass file: reads the first line, and raw bytes starting with a newline gave an empty password (run 44999939810)
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/data.tgz" -out "$pack/data.tgz.enc" -pass file:"$RUNNER_TEMP/key.bin"
+          openssl pkeyutl -encrypt -pubin -inkey .github/one-quote-data.pub.pem \
+            -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/key.bin" -out "$pack/key.bin.enc"
+          cp "$out/count.json" "$pack/"
+          rm -f "$RUNNER_TEMP/key.bin" "$RUNNER_TEMP/data.tgz"
+          tar cf "$RUNNER_TEMP/${{ github.run_id }}-${{ github.run_attempt }}.tar" -C "$pack" data.tgz.enc key.bin.enc count.json
+          ls -l "$pack" "$RUNNER_TEMP/${{ github.run_id }}-${{ github.run_attempt }}.tar"
+          echo "tar=$RUNNER_TEMP/${{ github.run_id }}-${{ github.run_attempt }}.tar" >> "$GITHUB_OUTPUT"
+      - name: Keep the hour in the month's release
+        if: always() && steps.pack.outputs.tar != ''
+        id: keep
+        run: |
+          tag=recorder-b-$(date -u +%Y%m)
+          gh release view "$tag" -R "$R" >/dev/null 2>&1 ||
+            gh release create "$tag" -R "$R" --prerelease --title "$tag" \
+              --notes "Encrypted hourly recordings of recorder/'s second line (events only, see .github/workflows/recorder-b.yml); read them with recorder/read.py --line b." ||
+            gh release view "$tag" -R "$R" >/dev/null
+          gh release upload "$tag" "${{ steps.pack.outputs.tar }}" -R "$R" --clobber
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.keep.outcome != 'success' && steps.pack.outputs.tar != ''
+        with:
+          name: recorder-b-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.pack.outputs.tar }}
+          retention-days: 90
+      # The state moves on only once the hour is kept, so an hour that couldn't be kept is recorded again
+      # where the sources keep a position (Lighter's blobs).
+      - name: Save the state
+        if: always() && steps.keep.outcome == 'success'
+        run: |
+          gh release view recorder-b-state -R "$R" >/dev/null 2>&1 ||
+            gh release create recorder-b-state -R "$R" --prerelease --title recorder-b-state \
+              --notes "Each recorder source's state (last run, how far it got). No data." ||
+            gh release view recorder-b-state -R "$R" >/dev/null
+          cp "$RUNNER_TEMP/state.json" "$RUNNER_TEMP/state.next.json"
+          if [ "${{ steps.state.outputs.from }}" = "state.next.json" ]; then order="state.json state.next.json"
+          else order="state.next.json state.json"; fi
+          for f in $order; do gh release upload recorder-b-state "$RUNNER_TEMP/$f" -R "$R" --clobber || exit 1; done
+      - name: Back off after a failed hour
+        if: always() && (steps.record.outcome == 'failure' || steps.state.outcome == 'failure')
+        run: sleep 300
+      - name: Start the next hour
+        if: always() && steps.window.outcome == 'success' && github.ref == 'refs/heads/main'
+        run: gh workflow run recorder-b -R "$R" --ref main

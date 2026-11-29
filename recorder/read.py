@@ -1,7 +1,9 @@
 """Read what the recorder kept: download the hours from the monthly releases (recorder-YYYYMM), decrypt them
 with the private key (kept off GitHub) and print one source's rows as JSON lines.
 
-    python3 -I recorder/read.py SOURCE [--from 2026-11-21] [--to 2026-11-22] [--key PEM] > rows.jsonl
+    python3 -I recorder/read.py SOURCE [--from 2026-11-21] [--to 2026-11-22] [--key PEM] [--line b] > rows.jsonl
+
+--line b reads the second line (.github/workflows/recorder-b.yml: events only, half an hour out of step).
 
 Hours are cached under recorder/data/<run id>/ (git-ignored), so a second read downloads only new hours.
 """
@@ -26,12 +28,14 @@ def gh(*args: str) -> str:
     return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
 
 
-def hours(since: float, until: float):
-    """(run id, count.json) of every hour that overlaps [since, until), downloading and decrypting as needed."""
+def hours(since: float, until: float, line: str = ""):
+    """(run id, count.json) of every hour that overlaps [since, until), downloading and decrypting as needed.
+    line "" is recorder.yml (recorder-YYYYMM), "b" the second line (recorder-b-YYYYMM)."""
+    prefix = f"recorder-{line}-" if line else "recorder-"
     tags = [t for t in gh("release", "list", "-R", REPO, "-L", "200", "--json", "tagName", "-q", ".[].tagName").split()
-            if t.startswith("recorder-") and t[9:].isdigit()]
+            if t.startswith(prefix) and t[len(prefix):].isdigit()]
     for tag in sorted(tags):
-        month = datetime.strptime(tag[9:], "%Y%m").replace(tzinfo=timezone.utc).timestamp()
+        month = datetime.strptime(tag[len(prefix):], "%Y%m").replace(tzinfo=timezone.utc).timestamp()
         if month > until or month + 32 * 86400 < since:
             continue
         for asset in gh("release", "view", tag, "-R", REPO, "--json", "assets", "-q", ".assets[].name").split():
@@ -84,9 +88,10 @@ def main() -> None:
     p.add_argument("--from", dest="since", type=day, default=0.0)
     p.add_argument("--to", dest="until", type=day, default=4e9)
     p.add_argument("--key", type=Path, default=Path.home() / ".config/fabrknt/research-data-key.pem")
+    p.add_argument("--line", default="", help='"b" for the second line (recorder-b.yml, events only)')
     a = p.parse_args()
     n = 0
-    for run, _ in sorted(hours(a.since, a.until), key=lambda x: x[1]["start"]):
+    for run, _ in sorted(hours(a.since, a.until, a.line), key=lambda x: x[1]["start"]):
         f = decrypt(run, a.key) / f"{a.source}.jsonl.gz"
         if not f.exists():
             continue

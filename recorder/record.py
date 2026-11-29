@@ -9,6 +9,9 @@ OUT_DIR/count.json says, per source, how many calls worked, how many of those we
 failed (by exception type only), how many rows they gave, and the source's last public status. It holds
 no data, so it is kept unencrypted for the health check, and so is the log.
 
+RECORDER_ONLY (comma-separated source names), if set, runs only those sources: the second line
+(.github/workflows/recorder-b.yml) runs only events, half an hour out of step with this one.
+
 STATE_JSON carries each source's state from one job to the next. A source's run(state) works on a copy
 and may set state["status"] (small, public: {"incomplete": bool, "behind_s": seconds}); an incomplete
 call is tried again within 10 minutes.
@@ -16,6 +19,7 @@ call is tried again within 10 minutes.
 
 import gzip
 import json
+import os
 import sys
 import threading
 import time
@@ -33,6 +37,9 @@ GRACE = 900       # a call that started before the deadline may finish this long
 
 def main(minutes: float, out: Path, state_path: Path) -> None:
     sources = tomllib.loads((HERE / "sources.toml").read_text())["source"]
+    only = [x for x in os.environ.get("RECORDER_ONLY", "").split(",") if x]
+    if only:  # a second line (recorder-b) runs only some sources
+        sources = [x for x in sources if x["name"] in only]
     out.mkdir(parents=True, exist_ok=True)
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     lock, stopping = threading.Lock(), threading.Event()
