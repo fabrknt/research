@@ -335,12 +335,35 @@ class HotShare:
                 subprocess.run(["gh", "release", "download", "recorder-hot", "-p", f"{other}.json", "-R", REPO_SHARE,
                                 "-O", q, "--clobber"], check=True, capture_output=True, timeout=60)
                 with open(q) as f:
-                    got = json.load(f)
+                    got = valid_share(json.load(f))
+                if got is None:
+                    raise ValueError("bad share payload")  # keep the last valid one
                 with self.lock:
                     self.theirs = got
             except Exception:
                 with self.lock:
                     self.failed += 1
+
+
+def valid_share(x):
+    """The other line's payload, only if it is exactly what HotShare publishes: {"hot": {hash: expiry}, "new":
+    {hash: expiry}} with 16-hex-digit hashes (key()) and finite numeric expiries. Anything else is dropped, so a
+    bad file can neither break sampling nor bring a plain name into this line's published state."""
+    import math
+    import re
+    if not isinstance(x, dict):
+        return None
+    out = {}
+    for k in ("hot", "new"):
+        d = x.get(k, {})
+        if not isinstance(d, dict):
+            return None
+        for h, e in d.items():
+            if not (isinstance(h, str) and re.fullmatch(r"[0-9a-f]{16}", h)) or isinstance(e, bool) \
+                    or not isinstance(e, (int, float)) or not math.isfinite(e):
+                return None
+        out[k] = dict(d)
+    return out
 
 
 _share = HotShare()
