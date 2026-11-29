@@ -130,6 +130,7 @@ class Trades:
         self.held = 0
         self.dropped = 0
         self.heard = 0.0          # the connection's last fully processed message
+        self.first_heard = None   # this process's first message (for the public status: when the feed ran)
         self.acked: dict = {}     # name -> the feeds whose subscription this connection acknowledged
         self.cov: dict = {}       # name -> start of its open covered piece on this connection
         self.drop_span = None     # (first, last) receipt time of messages dropped since the last take
@@ -170,6 +171,8 @@ class Trades:
         together."""
         with self.lock:
             self.heard = at
+            if self.first_heard is None:
+                self.first_heard = at
             self.up = True
             ch = m.get("channel")
             if ch == "subscriptionResponse":
@@ -267,7 +270,7 @@ class Trades:
     def status(self) -> dict:
         with self.lock:
             return {"up": self.up, "down_s": 0 if self.up else round(time.time() - self.down_since),
-                    "reconnects": self.reconnects}
+                    "reconnects": self.reconnects, "heard_from": self.first_heard, "heard_to": self.heard or None}
 
 
 _trades = Trades()
@@ -487,6 +490,7 @@ def run(state: dict) -> list[dict]:
                        "lighter_markets_ok": _cache["lighter_ok"], "push_failed": _cache["push_failed"],
                        "push_queued": _outbox.unfinished_tasks,  # waiting or being retried
                        "trades_up": feed["up"], "trades_down_s": feed["down_s"], "trades_reconnects": feed["reconnects"],
+                       "feed_from": feed["heard_from"], "feed_to": feed["heard_to"],
                        "trades_dropped": dropped,
                        "incomplete": (wanted > 0 and failed * 2 >= wanted) or (bool(hot or new) and not _cache["lighter_ok"])
                        or feed_down}

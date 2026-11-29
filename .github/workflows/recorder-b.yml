@@ -57,13 +57,28 @@ jobs:
           else
             cat "$RUNNER_TEMP/err"; exit 1
           fi
+      # Both lines record the same names: take in the other line's hot names (hashes and expiries only).
+      - name: Take in the other line's hot names
+        if: steps.state.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          d=$RUNNER_TEMP/other; mkdir -p "$d"
+          for f in state.json state.next.json; do
+            gh release download recorder-state -R "$R" -p "$f" -O "$d/$f" 2>/dev/null || true
+          done
+          ls "$d"/*.json >/dev/null 2>&1 && python3 -I recorder/merge_hot.py "$RUNNER_TEMP/state.json" "$d"/*.json || echo "no other state"
       - name: Record
         id: record
         if: steps.state.outcome == 'success'
         continue-on-error: true
         env:
           RECORDER_ONLY: events
-        run: python3 -I recorder/record.py "${{ inputs.minutes || '55' }}" "$RUNNER_TEMP/out" "$RUNNER_TEMP/state.json"
+        # Ends at :55 every hour, whenever it started, so this line's gap stays about :55 to :01, half an hour
+        # from recorder.yml's (about :25 to :31). A start after :50 records on to the next hour's :55.
+        run: |
+          m=$(( (55 - 10#$(date -u +%M) + 60) % 60 )); [ "$m" -lt 5 ] && m=$(( m + 60 ))
+          python3 -I recorder/record.py "${{ inputs.minutes || '$m' }}" "$RUNNER_TEMP/out" "$RUNNER_TEMP/state.json"
       - name: Encrypt
         if: always()
         id: pack
