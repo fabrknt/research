@@ -44,7 +44,11 @@ state["prep"] hash -> hash of its deployer settings.
 """
 
 import hashlib
+import json
+import os
 import queue
+import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
@@ -68,6 +72,8 @@ HL_WS = "wss://api.hyperliquid.xyz/ws"
 WS_PING_S = 30     # Hyperliquid drops a connection that is quiet for 60 s
 WS_DOWN_S = 60     # hot names but no trade feed for this long: the run is incomplete
 WS_QUIET_S = 70    # nothing received for this long (pongs included): the connection is taken as dead
+SHARE_S = 120     # how often the two recorder lines exchange their hot names (HotShare)
+REPO_SHARE = os.environ.get("GITHUB_REPOSITORY", "fabrknt/research")
 SEEN_MAX = 200_000  # trade keys kept to drop the ones a resubscription sends again
 BUF_MAX = 300_000   # trades held between two runs; more are dropped and counted
 
@@ -131,6 +137,8 @@ class Trades:
         self.dropped = 0
         self.heard = 0.0          # the connection's last fully processed message
         self.first_heard = None   # this process's first message (for the public status: when the feed ran)
+        self.spans: list = []     # [from, to] of each connection's messages in this process, for the public status
+        self.span_open = False
         self.acked: dict = {}     # name -> the feeds whose subscription this connection acknowledged
         self.cov: dict = {}       # name -> start of its open covered piece on this connection
         self.drop_span = None     # (first, last) receipt time of messages dropped since the last take
@@ -173,6 +181,11 @@ class Trades:
             self.heard = at
             if self.first_heard is None:
                 self.first_heard = at
+            if self.span_open:
+                self.spans[-1][1] = at
+            else:
+                self.spans.append([at, at])
+                self.span_open = True
             self.up = True
             ch = m.get("channel")
             if ch == "subscriptionResponse":
@@ -260,6 +273,7 @@ class Trades:
                 for c in list(self.cov):
                     self._close(c)
                 self.acked = {}
+                self.span_open = False
                 if self.up:
                     self.down_since = time.time()
                     self.reconnects += 1
@@ -270,10 +284,66 @@ class Trades:
     def status(self) -> dict:
         with self.lock:
             return {"up": self.up, "down_s": 0 if self.up else round(time.time() - self.down_since),
-                    "reconnects": self.reconnects, "heard_from": self.first_heard, "heard_to": self.heard or None}
+                    "reconnects": self.reconnects, "heard_from": self.first_heard, "heard_to": self.heard or None,
+                    "spans": [[round(a, 1), round(b, 1)] for a, b in self.spans[-60:]]}
 
 
 _trades = Trades()
+
+
+class HotShare:
+    """The two recorder lines (recorder.yml as "a", recorder-b.yml as "b") share their hot names while they run:
+    every SHARE_S a background thread uploads this line's hot names and listing windows (hashes and expiries
+    only, like the published state) as <line>.json to the release recorder-hot, and downloads the other line's.
+    run() adds the other line's names it lacks, so a move one line saw while the other was between jobs is
+    recorded by both within a couple of minutes. Off unless HOT_SHARE is set (a GitHub job with gh and a token).
+    Failures are counted in the status and never stop the source."""
+
+    def __init__(self) -> None:
+        self.line = os.environ.get("HOT_SHARE", "")
+        self.lock = threading.Lock()
+        self.mine: dict = {}
+        self.theirs: dict = {}
+        self.failed = 0
+        self.thread = None
+
+    def offer(self, hot: dict, new: dict) -> dict:
+        """Publish ours (latest), and return the other line's {"hot": ..., "new": ...} seen so far."""
+        if not self.line:
+            return {}
+        with self.lock:
+            self.mine = {"hot": dict(hot), "new": dict(new), "at": time.time()}
+            if not self.thread:
+                self.thread = threading.Thread(target=self.loop, daemon=True)
+                self.thread.start()
+            return dict(self.theirs)
+
+    def loop(self) -> None:
+        other = "b" if self.line == "a" else "a"
+        d = tempfile.mkdtemp()
+        while True:
+            time.sleep(SHARE_S)
+            with self.lock:
+                mine = dict(self.mine)
+            try:
+                p = os.path.join(d, f"{self.line}.json")
+                with open(p, "w") as f:
+                    json.dump(mine, f)
+                subprocess.run(["gh", "release", "upload", "recorder-hot", p, "-R", REPO_SHARE, "--clobber"],
+                               check=True, capture_output=True, timeout=60)
+                q = os.path.join(d, f"{other}.json")
+                subprocess.run(["gh", "release", "download", "recorder-hot", "-p", f"{other}.json", "-R", REPO_SHARE,
+                                "-O", q, "--clobber"], check=True, capture_output=True, timeout=60)
+                with open(q) as f:
+                    got = json.load(f)
+                with self.lock:
+                    self.theirs = got
+            except Exception:
+                with self.lock:
+                    self.failed += 1
+
+
+_share = HotShare()
 
 
 PREP_FIELDS = {"assetToStreamingOiCap": "oi_cap", "assetToFundingMultiplier": "funding_mult",
@@ -425,6 +495,11 @@ def run(state: dict) -> list[dict]:
             if k not in hot:  # a name already hot only has its 72 h extended; the trigger row marks the start
                 rows.append({"t": now, "kind": "trigger", "name": name, "why": why, "move": move})
             hot[k] = now + HOT_S
+    theirs = _share.offer(hot, new)
+    for k, dst in (("hot", hot), ("new", new)):  # the other recorder line's hot names, if it shares them
+        for h, exp in (theirs.get(k) or {}).items():
+            if isinstance(exp, (int, float)) and exp > now and exp > dst.get(h, 0):
+                dst[h] = exp
     if len(hot) > MAX_HOT:  # keep the most recently triggered
         hot = dict(sorted(hot.items(), key=lambda x: -x[1])[:MAX_HOT])
     if len(new) > MAX_NEW:
@@ -489,8 +564,9 @@ def run(state: dict) -> list[dict]:
     state["status"] = {"hot": len(hot), "listing_hot": len(new), "books_wanted": wanted, "books_failed": failed,
                        "lighter_markets_ok": _cache["lighter_ok"], "push_failed": _cache["push_failed"],
                        "push_queued": _outbox.unfinished_tasks,  # waiting or being retried
+                       "hot_share_failed": _share.failed,
                        "trades_up": feed["up"], "trades_down_s": feed["down_s"], "trades_reconnects": feed["reconnects"],
-                       "feed_from": feed["heard_from"], "feed_to": feed["heard_to"],
+                       "feed_from": feed["heard_from"], "feed_to": feed["heard_to"], "feed_spans": feed["spans"],
                        "trades_dropped": dropped,
                        "incomplete": (wanted > 0 and failed * 2 >= wanted) or (bool(hot or new) and not _cache["lighter_ok"])
                        or feed_down}

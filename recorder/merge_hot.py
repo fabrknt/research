@@ -9,6 +9,7 @@ Nothing else is taken: each line keeps its own record of what it has seen. Write
 """
 
 import json
+import os
 import sys
 import time
 
@@ -36,7 +37,10 @@ def main() -> None:
             if exp > now and exp > cur.get(h, 0):
                 added += h not in cur
                 cur[h] = exp
-    json.dump(mine, open(mine_p, "w"))
+    tmp = mine_p + ".tmp"  # written whole, then put in place: a failure never leaves a half-written state
+    with open(tmp, "w") as f:
+        json.dump(mine, f)
+    os.replace(tmp, mine_p)
     print(f"took in {added} hot names from the other line")
 
 

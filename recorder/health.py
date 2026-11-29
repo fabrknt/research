@@ -73,7 +73,7 @@ def storage() -> list[str]:
 def uncovered(spans: list, since: float, until: float) -> list:
     """Stretches of [since, until) longer than GAP_S that no job of either line was recording."""
     gaps, at = [], since
-    for a, b in sorted(spans):
+    for a, b in sorted((max(a, since), min(b, until)) for a, b in spans if b > since and a < until):
         if a - at > GAP_S:
             gaps.append((at, a))
         at = max(at, b)
@@ -127,7 +127,9 @@ def main(dry: bool) -> None:
         # when each job's events feed was actually receiving (from 2026-11-30; older hours have no such field)
         for c in hours:
             st = (c["sources"].get("events") or {}).get("status") or {}
-            if st.get("feed_from") and st.get("feed_to"):
+            if st.get("feed_spans"):  # each connection's span, so an outage inside a job shows
+                spans += [(x[0], x[1]) for x in st["feed_spans"]]
+            elif st.get("feed_from") and st.get("feed_to"):
                 spans.append((st["feed_from"], st["feed_to"]))
     # events is recorded by both lines: together they should leave no stretch uncovered (the hour running now
     # isn't in yet, so the window ends at the newest finished hour)

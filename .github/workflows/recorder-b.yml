@@ -12,8 +12,8 @@ on:
   workflow_dispatch:
     inputs:
       minutes:
-        description: "minutes to record"
-        default: "55"
+        description: "minutes to record (empty: until :55, which keeps this line half an hour from recorder.yml)"
+        default: ""
 
 concurrency:
   group: recorder-b
@@ -74,6 +74,7 @@ jobs:
         continue-on-error: true
         env:
           RECORDER_ONLY: events
+          HOT_SHARE: b
         # Ends at :55 every hour, whenever it started, so this line's gap stays about :55 to :01, half an hour
         # from recorder.yml's (about :25 to :31). A start after :50 records on to the next hour's :55.
         run: |
