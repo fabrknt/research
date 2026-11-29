@@ -24,8 +24,12 @@ saw the name halted, so settings that were already there at registration are not
 baseline is kept in state across processes on purpose: settings that changed between two processes, while the
 name stayed halted, are a real change and are announced at the first read of the new process.
 
-Rows: {"kind": "trigger", "name", "why": "move" | "new" | "registered" | "prep", "move", "oracle"?, "prep"?}
-and {"kind": "book", "name", "hl", "lighter"}.
+Every trade of the hot names on Hyperliquid also comes from the WebSocket "trades" feed (class Trades below,
+from 2026-11-29), so a replay can tell what traded between two 10 s books, not only how the book moved.
+
+Rows: {"kind": "trigger", "name", "why": "move" | "new" | "registered" | "prep", "move", "oracle"?, "prep"?},
+{"kind": "book", "name", "hl", "lighter"} and {"kind": "trades", "name", "hl": [[time ms, px, sz, side, tid], ...]}
+(side "B" when the taker bought, "A" when it sold; the trade's users are not kept).
 The state is published unencrypted, so it holds names only as hashes (they come from the venues' APIs):
 state["known"] the names seen so far, state["hot"] hash -> expiry for moves, state["new"] the same for
 listings, state["registered"] halted names seen,
@@ -39,6 +43,7 @@ import time
 from collections import deque
 
 from common import fetch, hl, hl_dexes, notify
+from ws import WS
 
 LIGHTER = "https://mainnet.zklighter.elliot.ai/api/v1"
 MOVE = 0.015
@@ -52,6 +57,12 @@ PENDING_EVERY = 6  # runs: re-read the dexes holding never-traded halted names (
 
 LIGHTER_EVERY = 3  # runs: about 18 Lighter calls a minute at most, beside one_quote's 40 every 5 minutes
 START_DELAY = 20   # s: the first run waits, so this cold start doesn't stack on the other sources'
+HL_WS = "wss://api.hyperliquid.xyz/ws"
+WS_PING_S = 30     # Hyperliquid drops a connection that is quiet for 60 s
+WS_DOWN_S = 60     # hot names but no trade feed for this long: the run is incomplete
+WS_QUIET_S = 70    # nothing received for this long (pongs included): the connection is taken as dead
+SEEN_MAX = 200_000  # trade keys kept to drop the ones a resubscription sends again
+BUF_MAX = 300_000   # trades held between two runs; more are dropped and counted
 
 _cache = {"at": 0.0, "vlm": {}, "dexes": [], "halted": {}, "oracle": {}, "prep": {}, "lighter": {}, "lighter_ok": True,
           "runs": 0, "prep_t": 0.0, "seen_halted": {}, "push_failed": 0}
@@ -75,6 +86,112 @@ def push(title: str, body: str) -> None:
         _cache["sender"] = threading.Thread(target=_sender, daemon=True)
         _cache["sender"].start()
     _outbox.put((title, body, time.time()))
+
+
+class Trades:
+    """Every Hyperliquid trade of the hot names, from the WebSocket "trades" feed in a background thread.
+
+    The info API's recentTrades gives only the last 10 trades (about 2 s of BTC), so a 10 s poll misses most;
+    the feed sends all of them. run() sets the names wanted and takes what came since the last run. A
+    (re)subscription first sends recent trades again, which are dropped by (time, coin, tid), the key
+    Hyperliquid gives for a trade. The feed counts as up from the first message after connecting until
+    nothing (not even a pong) has come for WS_QUIET_S; while it is down nothing is kept, and the status
+    says for how long. A job's last seconds after its final run, and the minutes between jobs, are not
+    kept (the books have the same gap).
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.want: set = set()
+        self.buf: dict = {}
+        self.seen: set = set()
+        self.order: deque = deque()
+        self.up = False
+        self.down_since = time.time()
+        self.reconnects = 0
+        self.held = 0
+        self.dropped = 0
+        self.thread = None
+
+    def wanted(self, want: set) -> None:
+        with self.lock:
+            self.want = set(want)
+            if not self.thread:
+                self.thread = threading.Thread(target=self.loop, daemon=True)
+                self.thread.start()
+
+    def take(self) -> tuple[dict, int]:
+        with self.lock:
+            out, self.buf, self.held = self.buf, {}, 0
+            dropped, self.dropped = self.dropped, 0
+        return out, dropped
+
+    def keep(self, data: list) -> None:
+        with self.lock:
+            for x in data:
+                k = (x["time"], x["coin"], x["tid"])
+                if k in self.seen or x["coin"] not in self.want:
+                    continue
+                self.seen.add(k)
+                self.order.append(k)
+                if len(self.order) > SEEN_MAX:
+                    self.seen.discard(self.order.popleft())
+                if self.held >= BUF_MAX:
+                    self.dropped += 1
+                    continue
+                self.held += 1
+                self.buf.setdefault(x["coin"], []).append((x["time"], x["px"], x["sz"], x["side"], x["tid"]))
+
+    def loop(self) -> None:
+        while True:
+            w = None
+            try:
+                w = WS(HL_WS, timeout=5)
+                subbed: set = set()
+                last_ping = heard = time.time()
+                while True:
+                    with self.lock:
+                        want = set(self.want)
+                    for c in sorted(want - subbed):
+                        w.send({"method": "subscribe", "subscription": {"type": "trades", "coin": c}})
+                    for c in sorted(subbed - want):
+                        w.send({"method": "unsubscribe", "subscription": {"type": "trades", "coin": c}})
+                    subbed = want
+                    if time.time() - last_ping > WS_PING_S:
+                        w.send({"method": "ping"})
+                        last_ping = time.time()
+                    if time.time() - heard > WS_QUIET_S:
+                        raise TimeoutError("feed quiet")
+                    try:
+                        m = w.recv()
+                    except TimeoutError:
+                        continue
+                    heard = time.time()
+                    with self.lock:
+                        self.up = True
+                    if m.get("channel") == "trades":
+                        self.keep(m.get("data") or [])
+            except Exception:
+                pass
+            if w:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            with self.lock:
+                if self.up:
+                    self.down_since = time.time()
+                    self.reconnects += 1
+                self.up = False
+            time.sleep(5)
+
+    def status(self) -> dict:
+        with self.lock:
+            return {"up": self.up, "down_s": 0 if self.up else round(time.time() - self.down_since),
+                    "reconnects": self.reconnects}
+
+
+_trades = Trades()
 
 
 PREP_FIELDS = {"assetToStreamingOiCap": "oi_cap", "assetToFundingMultiplier": "funding_mult",
@@ -232,6 +349,8 @@ def run(state: dict) -> list[dict]:
         new = dict(sorted(new.items(), key=lambda x: -x[1])[:MAX_NEW])
 
     names = {key(n): n for n in mids}
+    hot_names = {names[k] for k in [*new, *hot] if k in names}
+    _trades.wanted(hot_names)  # before the books, so a new move's trades are not kept waiting on them
     with_lighter = _cache["runs"] % LIGHTER_EVERY == 0
     wanted = failed = 0
     for k in [*new, *hot]:
@@ -260,6 +379,12 @@ def run(state: dict) -> list[dict]:
                 failed += 1
         rows.append(row)
 
+    got, dropped = _trades.take()
+    for name, trades in got.items():
+        rows.append({"t": now, "kind": "trades", "name": name, "hl": trades})
+    feed = _trades.status()
+    feed_down = (bool(hot_names) and not feed["up"] and feed["down_s"] > WS_DOWN_S) or dropped > 0
+
     for r in rows:
         if r["kind"] != "trigger" or r["why"] == "move":
             continue
@@ -276,5 +401,8 @@ def run(state: dict) -> list[dict]:
     state["status"] = {"hot": len(hot), "listing_hot": len(new), "books_wanted": wanted, "books_failed": failed,
                        "lighter_markets_ok": _cache["lighter_ok"], "push_failed": _cache["push_failed"],
                        "push_queued": _outbox.unfinished_tasks,  # waiting or being retried
-                       "incomplete": (wanted > 0 and failed * 2 >= wanted) or (bool(hot or new) and not _cache["lighter_ok"])}
+                       "trades_up": feed["up"], "trades_down_s": feed["down_s"], "trades_reconnects": feed["reconnects"],
+                       "trades_dropped": dropped,
+                       "incomplete": (wanted > 0 and failed * 2 >= wanted) or (bool(hot or new) and not _cache["lighter_ok"])
+                       or feed_down}
     return rows

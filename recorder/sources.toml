@@ -35,7 +35,7 @@ why = "What each Solana prop AMM would pay for SOL/USDC at three sizes each way,
 name = "events"
 module = "events"
 every = 10
-why = "The Hyperliquid and Lighter books every 10-30 s for 72 h after a name moves 1.5% from its last-minute high or low or first lists: what everyone wants later is the book around such moments, and no one sells it across venues at the same instant."
+why = "The Hyperliquid and Lighter books every 10-30 s, and every Hyperliquid trade, for 72 h after a name moves 1.5% from its last-minute high or low or first lists: what everyone wants later is the book around such moments and what traded against it, and no one sells it across venues at the same instant."
 
 [[source]]
 name = "xstocks_quotes"
