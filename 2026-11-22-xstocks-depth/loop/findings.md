@@ -1,0 +1,1 @@
+- 2026-12-03: at $10k in open hours, the better side's daily median (r_buy or r_sell) is >= 10 bp on every one of 7-8 session-days for 15 of 18 hedged names; not for ANTx (4/7), NVDAx (2/8), SPCXx (0/7). Volume per name not checked. Command: `python3 -I perday.py loop.summary.jsonl` (see experiments/2026-12-03T07.md)
