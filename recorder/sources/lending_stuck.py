@@ -17,7 +17,9 @@ episodes inside a day.
 
 A push (NTFY_TOPIC) goes out once per crossing when an Aave reserve can pay out under 0.5% of what is lent, a
 Morpho vault of $50M+ under 1% of its assets, or a Jupiter Lend USDC, USDT or SOL vault under 1% of its supply;
-the flag is kept in state so a reserve that stays stuck pushes once.
+the flag is kept in state so a reserve that stays stuck pushes once. A V2 vault under the line by the API is
+checked again on chain (idle plus what forceDeallocate can pull from its Blue markets) and alerts only if that
+is under the line too; if that check fails, the vault counts as unreadable for the run (flag kept, run incomplete).
 """
 
 import math
@@ -41,7 +43,7 @@ MORPHO_Q = ("{ vaults(first: 20, orderBy: TotalAssetsUsd, orderDirection: Desc, 
             "where: {chainId_in: [1, 8453], listed: true}) { items { address name chain { id } asset { symbol } "
             "state { totalAssets totalAssetsUsd } liquidity { underlying usd } } } }")
 MORPHO_V2_Q = ("{ vaultV2s(first: 20, orderBy: TotalAssetsUsd, orderDirection: Desc, "
-               "where: {chainId_in: [1, 8453], listed: true}) { items { address name chain { id } asset { symbol } "
+               "where: {chainId_in: [1, 8453], listed: true}) { items { address name chain { id } asset { symbol address } "
                "totalAssets totalAssetsUsd liquidity } } }")
 JUP_WATCH = {"jlUSDC", "jlUSDT", "jlWSOL"}
 LIMITS = {"aave": 0.005, "morpho": 0.01, "morpho2": 0.01, "jup": 0.01}
@@ -54,6 +56,54 @@ def _call(chain: str, to: str, data: str) -> int:
     if "result" not in d:
         raise RuntimeError("eth_call")
     return int(d["result"], 16)
+
+
+MORPHO_BLUE = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"  # same address on Ethereum and Base
+CHAIN_NAME = {1: "ethereum", 8453: "base"}
+
+
+def _word(n: int) -> str:
+    return hex(n)[2:].rjust(64, "0")
+
+
+def _addr(a: str) -> str:
+    return a[2:].lower().rjust(64, "0")
+
+
+def _call_raw(chain: str, to: str, data: str) -> str:
+    d = fetch(RPC[chain], {"jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                           "params": [{"to": to, "data": data}, "latest"]})
+    if "result" not in d:
+        raise RuntimeError("eth_call")
+    return d["result"][2:]
+
+
+def _v2_reachable(chain: str, vault: str, asset: str) -> int:
+    """What a Vault V2 can pay out now if forced: its idle assets plus, per Morpho Blue market it lends to through
+    market adapters, the lesser of the market's free liquidity and what the adapters hold there (forceDeallocate,
+    at the vault's penalty). The API's liquidity counts idle assets and the liquidity adapter only, so a vault with
+    no liquidity adapter reads 2-5% by design (Sentora PRIME and Huma PST, 12-13).
+
+    Positions are the adapter's own tracked shares (supplyShares(id); Blue's position can hold more, e.g. donated
+    shares the adapter cannot withdraw), valued with Blue's virtual balances, and summed per market before the
+    market's free liquidity caps them once. An adapter that is not a Blue market adapter raises; the caller then
+    treats the vault as unreadable."""
+    reach = _call(chain, asset, "0x70a08231" + _addr(vault))
+    mine, free = {}, {}
+    for i in range(_call(chain, vault, "0x5aa22bc8")):
+        adapter = "0x" + _call_raw(chain, vault, "0x4ef501ac" + _word(i))[-40:]
+        for j in range(_call(chain, adapter, "0xace48b45")):
+            mid = _call_raw(chain, adapter, "0x779a9683" + _word(j))[:64]
+            if mid not in free:
+                m = _call_raw(chain, MORPHO_BLUE, "0x5c60e39a" + mid)
+                supply_a, supply_s, borrow_a = int(m[0:64], 16), int(m[64:128], 16), int(m[128:192], 16)
+                free[mid] = (max(supply_a - borrow_a, 0), supply_a, supply_s)
+            _, supply_a, supply_s = free[mid]
+            shares = _call(chain, adapter, "0x6ead54d8" + mid)  # the adapter's tracked supplyShares(id)
+            mine[mid] = mine.get(mid, 0) + shares * (supply_a + 1) // (supply_s + 10**6)
+    for mid, held in mine.items():
+        reach += min(free[mid][0], held)
+    return reach
 
 
 def _int(v) -> int:
@@ -110,9 +160,17 @@ def run(state: dict) -> list[dict]:
                         usd = float(v["totalAssetsUsd"] or 0)
                     row |= {"total": str(total), "liquid": str(liq), "total_usd": round(usd)}
                     if total > 0:
+                        share = liq / total
+                        if kind == "morpho2" and share < LIMITS[kind]:
+                            # under the line by the API: count what forceDeallocate can still pull from Blue
+                            # if that check fails the vault is unreadable this run: not seen, so its flag stays
+                            # as it was, and the run is marked incomplete
+                            reach = _v2_reachable(CHAIN_NAME[v["chain"]["id"]], v["address"], v["asset"]["address"])
+                            row["reachable"] = str(reach)
+                            share = max(share, reach / total)
                         # every readable vault is seen (so a recovery clears its flag); only $50M+ ones alert
                         key = f"{kind}:{v['chain']['id']}:{v['address'].lower()}"
-                        seen[key] = (kind, liq / total, usd >= MORPHO_MIN_USD)
+                        seen[key] = (kind, share, usd >= MORPHO_MIN_USD)
                         usable += 1
                 except Exception as e:
                     row["err"] = type(e).__name__
