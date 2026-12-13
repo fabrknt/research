@@ -10,8 +10,9 @@ episodes inside a day.
 
 - Aave v3: Pool.getVirtualUnderlyingBalance(asset) (what the reserve can pay out) and the aToken's totalSupply
   (what is lent), for USDC, USDT and WETH on Ethereum and USDC and WETH on Base, by eth_call.
-- Morpho: the 20 largest listed vaults on Ethereum and Base by assets, with what they can pay out
-  (api.morpho.org/graphql; that endpoint is to be retired on 2027-01-31, so move to its REST API before then).
+- Morpho: the 20 largest listed vaults on Ethereum and Base by assets, V1 (MetaMorpho) and V2 each, with what they
+  can pay out (api.morpho.org/graphql; that endpoint is to be retired on 2027-01-31, so move to its REST API before
+  then).
 - Jupiter Lend (Solana): each earn token's supply and withdrawable now (lite-api.jup.ag/lend/v1/earn/tokens).
 
 A push (NTFY_TOPIC) goes out once per crossing when an Aave reserve can pay out under 0.5% of what is lent, a
@@ -39,8 +40,11 @@ SEL_SUPPLY = "0x18160ddd"  # totalSupply()
 MORPHO_Q = ("{ vaults(first: 20, orderBy: TotalAssetsUsd, orderDirection: Desc, "
             "where: {chainId_in: [1, 8453], listed: true}) { items { address name chain { id } asset { symbol } "
             "state { totalAssets totalAssetsUsd } liquidity { underlying usd } } } }")
+MORPHO_V2_Q = ("{ vaultV2s(first: 20, orderBy: TotalAssetsUsd, orderDirection: Desc, "
+               "where: {chainId_in: [1, 8453], listed: true}) { items { address name chain { id } asset { symbol } "
+               "totalAssets totalAssetsUsd liquidity } } }")
 JUP_WATCH = {"jlUSDC", "jlUSDT", "jlWSOL"}
-LIMITS = {"aave": 0.005, "morpho": 0.01, "jup": 0.01}
+LIMITS = {"aave": 0.005, "morpho": 0.01, "morpho2": 0.01, "jup": 0.01}
 MORPHO_MIN_USD = 50e6
 
 
@@ -85,33 +89,40 @@ def run(state: dict) -> list[dict]:
             failed += 1
         rows.append(row)
 
-    asked += 1
-    try:
-        items = fetch("https://api.morpho.org/graphql", {"query": MORPHO_Q})["data"]["vaults"]["items"]
-        usable = 0
-        for v in items:
-            row = {"t": time.time(), "kind": "morpho"}
-            try:
-                row |= {"chain": v["chain"]["id"], "vault": v["address"], "name": v.get("name"),
-                        "asset": (v.get("asset") or {}).get("symbol")}
-                total = _int(v["state"]["totalAssets"])
-                liq = _int(v["liquidity"]["underlying"])
-                usd = float(v["state"]["totalAssetsUsd"] or 0)
-                row |= {"total": str(total), "liquid": str(liq), "total_usd": round(usd)}
-                if total > 0:
-                    # every readable vault is seen (so a recovery clears its flag); only $50M+ ones alert
-                    key = f"morpho:{v['chain']['id']}:{v['address'].lower()}"
-                    seen[key] = ("morpho", liq / total, usd >= MORPHO_MIN_USD)
-                    usable += 1
-            except Exception as e:
-                row["err"] = type(e).__name__
-                bad_items += 1
-            rows.append(row)
-        if not usable:
-            raise ValueError("no usable vault")
-    except Exception as e:
-        rows.append({"t": time.time(), "kind": "morpho", "err": type(e).__name__})
-        failed += 1
+    # Morpho: vaults V1 (MetaMorpho) and V2; the largest are V2 now (12-13: $500M against V1's $68M)
+    for kind, query, path in (("morpho", MORPHO_Q, "vaults"), ("morpho2", MORPHO_V2_Q, "vaultV2s")):
+        asked += 1
+        try:
+            items = fetch("https://api.morpho.org/graphql", {"query": query})["data"][path]["items"]
+            usable = 0
+            for v in items:
+                row = {"t": time.time(), "kind": kind}
+                try:
+                    row |= {"chain": v["chain"]["id"], "vault": v["address"], "name": v.get("name"),
+                            "asset": (v.get("asset") or {}).get("symbol")}
+                    if kind == "morpho":
+                        total = _int(v["state"]["totalAssets"])
+                        liq = _int(v["liquidity"]["underlying"])
+                        usd = float(v["state"]["totalAssetsUsd"] or 0)
+                    else:
+                        total = _int(v["totalAssets"])
+                        liq = _int(v["liquidity"])
+                        usd = float(v["totalAssetsUsd"] or 0)
+                    row |= {"total": str(total), "liquid": str(liq), "total_usd": round(usd)}
+                    if total > 0:
+                        # every readable vault is seen (so a recovery clears its flag); only $50M+ ones alert
+                        key = f"{kind}:{v['chain']['id']}:{v['address'].lower()}"
+                        seen[key] = (kind, liq / total, usd >= MORPHO_MIN_USD)
+                        usable += 1
+                except Exception as e:
+                    row["err"] = type(e).__name__
+                    bad_items += 1
+                rows.append(row)
+            if not usable:
+                raise ValueError("no usable vault")
+        except Exception as e:
+            rows.append({"t": time.time(), "kind": kind, "err": type(e).__name__})
+            failed += 1
 
     asked += 1
     try:
