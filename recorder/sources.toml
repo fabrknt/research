@@ -60,3 +60,9 @@ name = "exit_queues"
 module = "exit_queues"
 every = 1800
 why = "How long the way out of staked ETH is (validator exit queue, Lido and ether.fi withdrawal queues) next to what selling wstETH, weETH, rsETH, ezETH and pufETH into WETH at 1-1,000 tokens costs under their redemption rates: a market in withdrawal-queue claims has a spread only when the queue is long and the DEX route thin at once, and neither side keeps that history together."
+
+[[source]]
+name = "lending_stuck"
+module = "lending_stuck"
+every = 600
+why = "What Aave v3 (Ethereum, Base), the 20 largest Morpho vaults and Jupiter Lend can pay out now against what is lent: a lender in a fully borrowed reserve sells at a discount in the first hours (aWETH 4.5-11% under par on 2026-04-19/20), such days come about once a year, and no one keeps this across venues at the same minute; Aave's daily history misses episodes inside a day."
