@@ -3,8 +3,9 @@ pay out right now against what is lent in them.
 
 The question (2026-12-13, stuck-lender market): a lender in a fully borrowed reserve cannot withdraw, and in the
 first hours it sells its position at a discount (2026-04-18, the rsETH incident: Aave WETH at 100% utilization in
-about 1.4 h and for about 12 days, USDC and USDT at 99-100% for five; aWETH sold 4.5-11% under par in the first
-48 h). Such days come about once a year and the first hours are the market, so the time to know is the hour it
+about 1.4 h and for about 12 days, USDC and USDT at 99-100% for five; aWETH traded 1-3% under par on Uniswap v3
+and up to 6.5% on CoW for about the first two days only; 2026-12-05, 0-1 WETH payable for about 70 min, priced no
+discount). Such days come about once a year and the first hours are the market, so the time to know is the hour it
 starts. Hourly Morpho history exists (its API) but not across venues at once, and Aave's daily history misses
 episodes inside a day.
 
