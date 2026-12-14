@@ -14,6 +14,8 @@ episodes inside a day.
   can pay out (api.morpho.org/graphql; that endpoint is to be retired on 2027-01-31, so move to its REST API before
   then).
 - Jupiter Lend (Solana): each earn token's supply and withdrawable now (lite-api.jup.ag/lend/v1/earn/tokens).
+- Aave v3: each reserve's deficit (Pool.getReserveDeficit), bad debt booked but not shown in the aToken's rate;
+  a push when it grows by 0.1% of what is lent.
 
 A push (NTFY_TOPIC) goes out once per crossing when an Aave reserve can pay out under 0.5% of what is lent, a
 Morpho vault of $50M+ under 1% of its assets, or a Jupiter Lend USDC, USDT or SOL vault under 1% of its supply;
@@ -39,6 +41,8 @@ AAVE = (
 )
 SEL_VIRTUAL = "0x6fb07f96"  # getVirtualUnderlyingBalance(address), cast sig 2026-12-13
 SEL_SUPPLY = "0x18160ddd"  # totalSupply()
+SEL_DEFICIT = "0xc952485d"  # getReserveDeficit(address), Aave v3.3+
+DEFICIT_JUMP = 0.001  # push when a reserve's booked bad debt grows by 0.1% of what is lent since the last reading
 MORPHO_Q = ("{ vaults(first: 20, orderBy: TotalAssetsUsd, orderDirection: Desc, "
             "where: {chainId_in: [1, 8453], listed: true}) { items { address name chain { id } asset { symbol } "
             "state { totalAssets totalAssetsUsd } liquidity { underlying usd } } } }")
@@ -123,6 +127,7 @@ def _int(v) -> int:
 def run(state: dict) -> list[dict]:
     rows, failed, asked, bad_items = [], 0, 0, 0
     seen = {}  # alert key -> (kind, share that can be paid out now 0..1, big enough to alert on)
+    deficits = {}  # aave key -> (booked bad debt, lent), both in the asset's units
 
     for chain, sym, asset, atoken in AAVE:
         asked += 1  # one reserve: two eth_calls, usable only together
@@ -134,6 +139,13 @@ def run(state: dict) -> list[dict]:
                 raise ValueError("supply")
             row |= {"available": str(avail), "lent": str(lent)}
             seen[f"aave:{chain}:{sym}"] = ("aave", avail / lent, True)
+            try:
+                deficit = _call(chain, POOL[chain], SEL_DEFICIT + asset[2:].lower().rjust(64, "0"))
+                row["deficit"] = str(deficit)
+                deficits[f"aave:{chain}:{sym}"] = (deficit, lent)
+            except Exception as e:
+                row["deficit_err"] = type(e).__name__
+                bad_items += 1
         except Exception as e:
             row["err"] = type(e).__name__
             failed += 1
@@ -217,7 +229,21 @@ def run(state: dict) -> list[dict]:
             flags[key] = notify("lenders stuck", f"{key}: {share * 100:.2f}% can be paid out (limit {LIMITS[kind] * 100:g}%)")
         elif not stuck:
             flags[key] = False
+    # Aave's booked bad debt (reserve deficit): the aToken's rate does not show it, so it is the credit part of a
+    # stuck lender's discount (2026-12-14: WETH 52,964 against 2.25M aWETH, left from April). Push once when it
+    # grows by DEFICIT_JUMP of what is lent since the last reading; the reading moves on only once the push went
+    # out (or when it falls: coverage). A reserve not read this run keeps its last reading.
+    last = state.setdefault("deficit", {})
+    for key, (deficit, lent) in deficits.items():
+        prev = last.get(key)
+        if prev is None or deficit <= prev:
+            last[key] = deficit
+            continue
+        if (deficit - prev) / lent >= DEFICIT_JUMP:
+            if notify("bad debt booked", f"{key}: deficit {prev} -> {deficit} ({deficit / lent * 100:.2f}% of what is lent)"):
+                last[key] = deficit
     lowest = sorted(seen.items(), key=lambda kv: kv[1][1])[:3]
     state["status"] = {"incomplete": failed > asked / 4 or bad_items > 0, "failed": failed, "bad_items": bad_items,
-                       "lowest": {k: round(v[1] * 100, 2) for k, v in lowest}}
+                       "lowest": {k: round(v[1] * 100, 2) for k, v in lowest},
+                       "deficit_pct": {k: round(d / n * 100, 3) for k, (d, n) in deficits.items() if d}}
     return rows
