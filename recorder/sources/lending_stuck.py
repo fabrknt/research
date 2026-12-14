@@ -15,7 +15,7 @@ episodes inside a day.
   then).
 - Jupiter Lend (Solana): each earn token's supply and withdrawable now (lite-api.jup.ag/lend/v1/earn/tokens).
 - Aave v3: each reserve's deficit (Pool.getReserveDeficit), bad debt booked but not shown in the aToken's rate;
-  a push when it grows by 0.1% of what is lent.
+  a push when it grows by 0.1% of what is lent, and when it falls by as much (covered: the credit haircut can drop).
 
 A push (NTFY_TOPIC) goes out once per crossing when an Aave reserve can pay out under 0.5% of what is lent, a
 Morpho vault of $50M+ under 1% of its assets, or a Jupiter Lend USDC, USDT or SOL vault under 1% of its supply;
@@ -233,14 +233,27 @@ def run(state: dict) -> list[dict]:
     # stuck lender's discount (2026-12-14: WETH 52,964 against 2.25M aWETH, left from April). Push once when it
     # grows by DEFICIT_JUMP of what is lent since the last reading; the reading moves on only once the push went
     # out (or when it falls: coverage). A reserve not read this run keeps its last reading.
+    # Coverage is watched the same way from the other side: push once when it falls by DEFICIT_JUMP of what is lent
+    # under the level the LPs last heard of (the highest reading since the last push either way; a fall moves it only
+    # once its push went out), since a covered deficit is the LPs' cue to lower the credit haircut.
     last = state.setdefault("deficit", {})
+    low = state.setdefault("deficit_low", {})
     for key, (deficit, lent) in deficits.items():
         prev = last.get(key)
+        low.setdefault(key, deficit if prev is None else prev)  # first run of this rule: start from the saved reading
         if prev is None or deficit <= prev:
             last[key] = deficit
-            continue
-        if (deficit - prev) / lent >= DEFICIT_JUMP:
+        elif (deficit - prev) / lent >= DEFICIT_JUMP:
             if notify("bad debt booked", f"{key}: deficit {prev} -> {deficit} ({deficit / lent * 100:.2f}% of what is lent)"):
+                last[key] = deficit
+                low[key] = deficit
+                continue
+        top = low[key]
+        if deficit >= top:
+            low[key] = deficit
+        elif (top - deficit) / lent >= DEFICIT_JUMP:
+            if notify("bad debt covered", f"{key}: deficit {top} -> {deficit} ({deficit / lent * 100:.2f}% of what is lent)"):
+                low[key] = deficit
                 last[key] = deficit
     lowest = sorted(seen.items(), key=lambda kv: kv[1][1])[:3]
     state["status"] = {"incomplete": failed > asked / 4 or bad_items > 0, "failed": failed, "bad_items": bad_items,
