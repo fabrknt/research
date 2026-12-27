@@ -1,6 +1,7 @@
 """Each venue's rules as they stand today: one row per item, its sha256, and whether it changed since it was
 last fetched (state["sha"]). Items: Hyperliquid perpDexs, meta (with margin tables) per dex and spotMeta;
-Lighter orderBookDetails; every page listed in the Hyperliquid, Lighter and Variational docs' llms.txt.
+Lighter orderBookDetails; every page listed in the Hyperliquid, Lighter and Variational docs' llms.txt
+(not GitBook's own /~gitbook/ endpoints, such as the MCP server it lists there since 2026-12).
 
 Items that fail are tried again (status incomplete, within 10 minutes), only those (all of a docs site's
 pages when its index failed), up to TRIES times a day; after that the day is closed with status
@@ -43,6 +44,8 @@ def items():
             continue
         yield name, None, lambda t=text: t
         for url in dict.fromkeys(re.findall(r"\]\((https://[^)\s]+)\)", text)):
+            if "/~gitbook/" in url:  # GitBook's own endpoints listed in llms.txt (its MCP server: 405 on GET), not pages
+                continue
             yield f"docs/{venue}/{url.split('://', 1)[1]}", name, (lambda u=url: (time.sleep(PAUSE), fetch(u, raw=True))[1])
 
 
